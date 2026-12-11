@@ -1,34 +1,35 @@
 name: Promote to Production
 
 # Promotes the continuously-integrated :staging image to the :prod channel
-# (published as :latest) and re-signs it with keyless cosign.
+# (published as :prod and :latest) and re-signs it with keyless cosign.
 #
 # Channel model (mirrors nearai/compose-manager, nearai/cloud-api):
 #   main push      -> :staging   (build.yml; vpc-server-staging CVM tracks this)
-#   promote (here) -> :latest     (vpc-server-prod CVM tracks this)
+#   promote (here) -> :prod and :latest (both set to the same digest)
 #
-# :latest only ever moves through this manual, confirmation-gated workflow, so
-# a merge to main can never silently change what production resolves.
+# :prod and :latest only ever move through this manual, confirmation-gated
+# workflow, so a merge to main can never silently change what production
+# resolves.
 
 on:
   workflow_dispatch:
     inputs:
       confirm:
-        description: 'Type "promote" to confirm promoting :staging to :latest'
+        description: 'Type "promote" to confirm promoting :staging to :prod and :latest'
         required: true
 
 env:
   REGISTRY: docker.io
   IMAGE_REPOSITORY: ${{ vars.DOCKER_REGISTRY_USER }}/${{ github.event.repository.name }}
 
-# Serialize :latest mutations so two promotions can't split-brain the prod tag.
+# Serialize :prod and :latest mutations so two promotions can't split-brain the prod tags.
 concurrency:
   group: prod-image-mutation
   cancel-in-progress: false
 
 jobs:
   promote:
-    name: Promote staging → latest
+    name: Promote staging → prod and latest
     permissions:
       contents: read
       id-token: write
@@ -90,30 +91,35 @@ jobs:
             --certificate-github-workflow-ref 'refs/heads/main' \
             "${{ env.REGISTRY }}/${{ env.IMAGE_REPOSITORY }}@${IMAGE_DIGEST}"
 
-      - name: Promote :staging → :latest
+      - name: Promote :staging → :prod and :latest
         run: |
           set -euo pipefail
           # Copy from the verified digest (not the :staging tag) so the bytes
-          # pushed to :latest are provably identical to the digest we verified,
-          # regardless of any concurrent main push racing the :staging tag.
-          skopeo copy --insecure-policy \
-            "docker://${{ env.REGISTRY }}/${{ env.IMAGE_REPOSITORY }}@${IMAGE_DIGEST}" \
-            "docker://${{ env.REGISTRY }}/${{ env.IMAGE_REPOSITORY }}:latest"
+          # pushed to :prod and :latest are provably identical to the digest we
+          # verified, regardless of any concurrent main push racing the
+          # :staging tag.
+          for tag in prod latest; do
+            skopeo copy --insecure-policy \
+              "docker://${{ env.REGISTRY }}/${{ env.IMAGE_REPOSITORY }}@${IMAGE_DIGEST}" \
+              "docker://${{ env.REGISTRY }}/${{ env.IMAGE_REPOSITORY }}:${tag}"
+          done
 
-      # Defend against a registry replica serving a stale/forked :latest: confirm
-      # the tag we just wrote resolves to exactly the digest we verified before
+      # Defend against a registry replica serving a stale/forked tag: confirm
+      # the tags we just wrote resolve to exactly the digest we verified before
       # we sign it. Fail loudly rather than sign an unexpected digest.
-      - name: Confirm :latest resolves to the promoted digest
+      - name: Confirm :prod and :latest resolve to the promoted digest
         run: |
           set -euo pipefail
-          LATEST_DIGEST=$(skopeo inspect "docker://${{ env.REGISTRY }}/${{ env.IMAGE_REPOSITORY }}:latest" | jq -r '.Digest')
-          if [ "${LATEST_DIGEST}" != "${IMAGE_DIGEST}" ]; then
-            echo "::error:::latest resolved to ${LATEST_DIGEST}, expected ${IMAGE_DIGEST}"
-            exit 1
-          fi
-          echo ":latest confirmed at ${LATEST_DIGEST}"
+          for tag in prod latest; do
+            RESOLVED_DIGEST=$(skopeo inspect "docker://${{ env.REGISTRY }}/${{ env.IMAGE_REPOSITORY }}:${tag}" | jq -r '.Digest')
+            if [ "${RESOLVED_DIGEST}" != "${IMAGE_DIGEST}" ]; then
+              echo "::error::${tag} resolved to ${RESOLVED_DIGEST}, expected ${IMAGE_DIGEST}"
+              exit 1
+            fi
+            echo ":${tag} confirmed at ${RESOLVED_DIGEST}"
+          done
 
-      - name: Sign promoted :latest with cosign (keyless)
+      - name: Sign promoted digest with cosign (keyless)
         run: |
           cosign sign --yes "${{ env.REGISTRY }}/${{ env.IMAGE_REPOSITORY }}@${IMAGE_DIGEST}"
 
@@ -122,7 +128,7 @@ jobs:
           {
             echo "## ${{ env.IMAGE_REPOSITORY }} promoted to production"
             echo ""
-            echo "- promoted: \`:staging\` → \`:latest\`"
+            echo "- promoted: \`:staging\` → \`:prod\`, \`:latest\`"
             echo "- digest: \`${IMAGE_DIGEST}\`"
             echo "- sigstore: https://search.sigstore.dev/?hash=${IMAGE_DIGEST}"
           } >> "$GITHUB_STEP_SUMMARY"
